@@ -1,0 +1,220 @@
+name: agentic-security-static
+
+services:
+  # Persistent SonarQube database. Start with: --profile sonar
+  sonar-db:
+    image: postgres:17-alpine
+    profiles: ["sonar"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${SONAR_DB_NAME:-sonarqube}
+      POSTGRES_USER: ${SONAR_DB_USER:-sonar}
+      POSTGRES_PASSWORD: ${SONAR_DB_PASSWORD:?Set SONAR_DB_PASSWORD in your .env file}
+    volumes:
+      - sonar_db_data:/var/lib/postgresql/data
+    networks:
+      - sonar-backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    cpus: 0.5
+    mem_limit: 1g
+
+  # Persistent static-analysis dashboard/server.
+  sonarqube:
+    image: sonarqube:26.11.0.134175-community
+    profiles: ["sonar"]
+    restart: unless-stopped
+    depends_on:
+      sonar-db:
+        condition: service_healthy
+    environment:
+      SONAR_JDBC_URL: jdbc:postgresql://sonar-db:5432/${SONAR_DB_NAME:-sonarqube}
+      SONAR_JDBC_USERNAME: ${SONAR_DB_USER:-sonar}
+      SONAR_JDBC_PASSWORD: ${SONAR_DB_PASSWORD:?Set SONAR_DB_PASSWORD in your .env file}
+    ports:
+      # Local host access only. For a remote host, use an SSH tunnel.
+      - "127.0.0.1:${SONARQUBE_PORT:-19000}:9000"
+    volumes:
+      - sonar_data:/opt/sonarqube/data
+      - sonar_extensions:/opt/sonarqube/extensions
+      - sonar_logs:/opt/sonarqube/logs
+      - sonar_temp:/opt/sonarqube/temp
+    networks:
+      - sonar-backend
+      - scanner-egress
+    ulimits:
+      nofile:
+        soft: 131072
+        hard: 131072
+      nproc:
+        soft: 8192
+        hard: 8192
+    cpus: 2.0
+    mem_limit: 5g
+    mem_reservation: 3g
+
+  # SonarScanner CLI is an on-demand job, not a daemon.
+  sonar-scanner:
+    image: sonarsource/sonar-scanner-cli:12.4.0.4321_8.4.0
+    profiles: ["sonar"]
+    init: true
+    depends_on:
+      sonarqube:
+        condition: service_started
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    entrypoint: ["sonar-scanner"]
+    command: ["--version"]
+    working_dir: /usr/src
+    environment:
+      HOME: /tmp
+      SONAR_USER_HOME: /tmp/sonar-user-home
+      SONAR_HOST_URL: http://sonarqube:9000
+      SONAR_TOKEN: ${SONAR_TOKEN:-}
+    volumes:
+      - ./workspace:/usr/src:ro
+      - ./cache/sonar-scanner:/tmp/sonar-user-home
+      - ./cache/sonar-work:/tmp/sonar-work
+    networks:
+      - scanner-egress
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+
+  # Trivy: dependency, filesystem, IaC and image scanning.
+  trivy:
+    image: aquasec/trivy:0.76.2
+    profiles: ["scanners"]
+    init: true
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    entrypoint: ["trivy"]
+    command: ["--version"]
+    working_dir: /src
+    environment:
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/.cache
+    volumes:
+      - ./workspace:/src:ro
+      - ./results:/reports
+      - ./cache/trivy:/tmp/.cache
+    networks:
+      - scanner-egress
+    security_opt:
+      - no-new-privileges:true
+
+  # Gitleaks: current files and complete Git history.
+  gitleaks:
+    image: ghcr.io/gitleaks/gitleaks:v8.30.1
+    profiles: ["scanners"]
+    init: true
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    entrypoint: ["gitleaks"]
+    command: ["version"]
+    working_dir: /src
+    environment:
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/.cache
+    volumes:
+      - ./workspace:/src:ro
+      - ./results:/reports
+    networks:
+      - scanner-egress
+    security_opt:
+      - no-new-privileges:true
+
+  # Semgrep CE: SAST rules and custom security patterns.
+  semgrep:
+    image: semgrep/semgrep:1.185.0
+    profiles: ["scanners"]
+    init: true
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    entrypoint: ["semgrep"]
+    command: ["--version"]
+    working_dir: /src
+    environment:
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/.cache
+    volumes:
+      - ./workspace:/src:ro
+      - ./results:/reports
+      - ./cache/semgrep:/tmp/.cache
+    networks:
+      - scanner-egress
+    security_opt:
+      - no-new-privileges:true
+
+  # OWASP ZAP packaged scans. The target network is internal and has no internet route.
+  # Default command only prints help; no scan starts automatically.
+  zap:
+    image: ${ZAP_IMAGE:-ghcr.io/zaproxy/zaproxy:stable}
+    profiles: ["dynamic"]
+    init: true
+    command: ["zap-baseline.py", "-h"]
+    working_dir: /zap/wrk
+    volumes:
+      - ./results/raw/zap:/zap/wrk:rw
+    networks:
+      - target-net
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    shm_size: 512mb
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m,mode=1777
+    cpus: 1.5
+    mem_limit: 3g
+
+  # Nmap is built locally from Debian's packaged Nmap. Use -sT for unprivileged TCP scans.
+  # The container has no raw-network capabilities and can only reach target-net.
+  nmap:
+    build:
+      context: ./scanners/nmap
+      dockerfile: Dockerfile
+    image: agentic-security-nmap:local
+    profiles: ["dynamic"]
+    init: true
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    entrypoint: ["nmap"]
+    command: ["--version"]
+    working_dir: /reports
+    volumes:
+      - ./results/raw/nmap:/reports:rw
+    networks:
+      - target-net
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cpus: 0.5
+    mem_limit: 512m
+
+volumes:
+  sonar_db_data:
+  sonar_data:
+  sonar_extensions:
+  sonar_logs:
+  sonar_temp:
+
+networks:
+  # Static scanners and SonarQube need outbound access for rules, updates and registries.
+  scanner-egress:
+    driver: bridge
+
+  # SonarQube's database is private and is not exposed to the host or scanner containers.
+  sonar-backend:
+    driver: bridge
+    internal: true
+
+  # Attach only the disposable target application and dynamic scanners to this network.
+  # A separate target Compose project can join it as an external network by this name.
+  target-net:
+    name: ${TARGET_NETWORK:-agentic-security-target}
+    driver: bridge
+    internal: true

@@ -1,0 +1,7 @@
+services:
+  sonar-scanner:
+    mem_limit: 6g
+    deploy:
+      resources:
+        limits:
+          memory: 6G

@@ -1,0 +1,10 @@
+
+# Folders required in repo's local dir
+
+cache/
+workspace/
+scanners/
+results/
+
+# Files to avoid
+*.zip
