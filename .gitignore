@@ -5,6 +5,9 @@ cache/
 workspace/
 scanners/
 results/
+venv/
 
 # Files to avoid
 *.zip
+*.env
+*.venv/

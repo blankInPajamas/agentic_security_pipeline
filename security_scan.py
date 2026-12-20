@@ -5,15 +5,16 @@ the repos in ./workspace and build a consolidated report in ./results/report.
 
 Layout (relative to the directory that holds docker-compose.yml):
     workspace/<repo>/...             repos to scan (one sub-directory per repo)
-    results/raw/<tool>/...           untouched tool output
-    results/logs/...                 container stdout/stderr per run
-    results/report/                  report.html, findings.json, findings.csv, runs.json
-    mappings/*.json                  CWE -> framework mappings (OWASP Top 10:2025 ships)
+    results/<repo>/raw/<tool>/...    untouched tool output
+    results/<repo>/logs/<tool>.log   container stdout/stderr per run
+    results/<repo>/report/           report.html, findings.json, findings.csv, runs.json
+    results/_combined/report/        all repos together (created when more than one repo has results)
+    mappings/*.json                  CWE -> framework mappings (OWASP Top 10:2025 is built in)
 
 Usage:
     python3 security_scan.py static                       # trivy, gitleaks, semgrep, sonar + report
     python3 security_scan.py static --tools trivy,semgrep --repos myapp api
-    python3 security_scan.py dynamic --zap-target http://myapp:8080 --nmap-target myapp
+    python3 security_scan.py dynamic --name juice-shop --zap-target http://juice-shop:3000 --nmap-target juice-shop
     python3 security_scan.py report                       # rebuild report from results/raw
     python3 security_scan.py --dry-run static             # print docker commands only
 
@@ -38,6 +39,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
@@ -55,6 +57,25 @@ RUN apt-get update \\
  && apt-get install -y --no-install-recommends nmap ca-certificates \\
  && rm -rf /var/lib/apt/lists/*
 """
+# OWASP Top 10:2025 CWE mapping (zlib+base64 JSON), built from github.com/OWASP/Top10 2025/docs/en.
+# Used when mappings/owasp_top10_2025.json is absent; it is then written to disk so you can edit it.
+_OWASP_2025_Z = (
+    "eNqdWk2PGzcM/SuDPfTUAPogKSm37aYFAqSnHIseDGfWO6nhMexZNIui/7322kqwDVZ5T7cB9EhR/BJJzT833jm5efvHza0L"
+    "b4MLOrwZPo7rx8O0PA2/T8f1vLufNo+H1TLNu5s/fz7hg7/greLf745ninF4Nx6nTUUFBBUvIP0G+jyuv20V9bIev4o23y9/"
+    "r05MPj7u99un4e5hNe2G31bT9sT5eCGSJk9PHfYrN0YCH9oSBAVU49uq8T84pbaXrb2cLsvlOyV9mDebabcZfhput+NhOX++"
+    "PHrinCmIu+Cl4u8OT/tl3hxW+4dp/ZJ5EE+A01UFvoJ/Ocx/jbvhdr0ej8fhbt4th3l7wZamOiJ1pFi5MS4TNXUQlavyUiW6"
+    "fVwext0yrZ/F+T/aU+hAoSOF7ghrpYygbYsaxSzHH8drcK0Ng3OoMwbncejllN5V6En8h9Xu0/Ycl/P98OuX9bg/y7Danuk+"
+    "TefvZ3WGqz67SAssYMCRvjPlhBB7KSMsXZRubcV+RUvuJtXQT2qAt2vG4z3UYITA5pjYDIZfCcGQk1kBQKnfH5LBXpdd9y4Z"
+    "TyIZD9KMR0wWHKo4FLFgToS7ZcaRM+PIzOUcmLs5MJdtKMKAlQEbHnqFsUlhbFIIm0TnGHBgwJEBCwNWBmwMODHgzIAZo3ig"
+    "n4w+IKCIgKhKMnpDeBY4FGJwBNYT2EBgI4EVAqsE1ghsIrCZwBJ2i4TdImG3SNgtEraIhC0iYYtI2CIStiAmAVEInclVD/m7"
+    "ZnM+DO9Wy+oU0cu4ec4ALwmZXCqEVpS5hRQuz6LGzpMq3NFFw5FIxrbuDjamBIuS8PNlROrM3N+lu4qvE5suUukntX7S1Esq"
+    "DvZz8UCLJgFuQCQoDrW+EJN6g9GENeU3DxuBIkUE7glFkE2FH1mKArWeKLK7dYeVpOasThKQAiRZ//bdYx3J0k9amLJXSvP5"
+    "QWpXSbtzgbM2Vaara9pUHeB3WlMQeyh11ktYOgkDMS9Q5ClOiZZAkQcsDdSQXWsZTI9xtRaZgEtF4OZQgWf1WlMgeEbBJdXu"
+    "9KZ4xajWfEVU6yyd1eAyES89tY6FWsYz/PXEHBAWhrPzzQxk3MOzeWKeZF443nC9Y4FoVSwgBordF6dF2FdMGLkFcQRpXogm"
+    "0l4GCjTDzaIRYQftmQCQwXnLErJpAcRP14lqh6MkhH2Es2RqmjYJ7JVJu8u3pNpPav2k+FQjKT5LS83fT5Lhk6A6BHiFU6Jq"
+    "kHStzPkapBK+IkYmDpQ7K+vU/OMhMW8qqQBlUm5ed9kBeSWHzvI3N3NxrpNamq0AXUJu+m42OK1kg19Tc9O9ctPypWmn+u74"
+    "2mpnAVg8PlAuPrVlgC+fgv9vUnoHOe2+uEh7lahKingGHJhEV5p/B5amh5e2tZqeWhqe+u9/zbpqLQ=="
+)
 GIT_SAFE_DIR_ENV = [
     "GIT_CONFIG_COUNT=1",
     "GIT_CONFIG_KEY_0=safe.directory",
@@ -134,15 +155,19 @@ def mk(tool, repo, category, rule, title, severity, file="", line=0, message="",
 
 # --------------------------------------------------------------------------- context
 class Ctx:
+    """Output layout (everything is kept per repo):
+        results/<repo>/raw/<tool>/<tool>.json|xml   raw tool output
+        results/<repo>/logs/<tool>.log              container stdout/stderr
+        results/<repo>/report/                      report.html, findings.json/csv, runs.json
+        results/_combined/report/                   all repos together (when more than one)
+    """
+
     def __init__(self, root: Path, compose_file: Path, dry_run: bool):
         self.root = root
         self.compose_file = compose_file
         self.dry_run = dry_run
         self.workspace = root / "workspace"
         self.results = root / "results"
-        self.raw = self.results / "raw"
-        self.logs = self.results / "logs"
-        self.report_dir = self.results / "report"
         self.cache = root / "cache"
         self.mappings_dir = root / "mappings"
         self.dotenv = read_dotenv(root / ".env")
@@ -158,15 +183,38 @@ class Ctx:
         self.sonar_pw = os.environ.get("SONAR_DB_PASSWORD") or self.dotenv.get("SONAR_DB_PASSWORD")
         if not self.sonar_pw:
             self.env["SONAR_DB_PASSWORD"] = "unused-placeholder"
-        self.sonar_token = os.environ.get("SONAR_TOKEN") or self.dotenv.get("SONAR_TOKEN") or ""
+        self.sonar_token = (os.environ.get("SONAR_TOKEN") or self.dotenv.get("SONAR_TOKEN") or "").strip()
         if self.sonar_token:
             self.env["SONAR_TOKEN"] = self.sonar_token
         self.sonar_port = os.environ.get("SONARQUBE_PORT") or self.dotenv.get("SONARQUBE_PORT") or "19000"
         self.compose = ["docker", "compose", "--project-directory", str(root), "-f", str(compose_file)]
-        self.runs_path = self.report_dir / "runs.json"
         self.runs = []
-        if self.runs_path.is_file():
-            self.runs = load_json(self.runs_path) or []
+        for f in sorted(self.results.glob("*/report/runs.json")):
+            self.runs += load_json(f) or []
+        self.failed_now = 0
+
+    # --- per-repo paths
+    def rdir(self, repo) -> Path:
+        return self.results / safe_name(repo)
+
+    def raw_dir(self, repo, tool) -> Path:
+        d = self.rdir(repo) / "raw" / tool
+        if not self.dry_run:
+            d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def log_path(self, repo, tool) -> Path:
+        d = self.rdir(repo) / "logs"
+        if not self.dry_run:
+            d.mkdir(parents=True, exist_ok=True)
+        return d / f"{tool}.log"
+
+    def report_dir(self, repo) -> Path:
+        return self.rdir(repo) / "report"
+
+    def cpath(self, p: Path) -> str:
+        """Path of a file under results/ as seen inside containers that mount ./results at /reports."""
+        return "/reports/" + p.relative_to(self.results).as_posix()
 
     def clear(self, path: Path):
         """Remove a stale output before a run (never during --dry-run)."""
@@ -174,9 +222,7 @@ class Ctx:
             path.unlink(missing_ok=True)
 
     def ensure_dirs(self):
-        for d in ["raw/trivy", "raw/gitleaks", "raw/semgrep", "raw/sonarqube", "raw/zap", "raw/nmap",
-                  "logs", "report"]:
-            (self.results / d).mkdir(parents=True, exist_ok=True)
+        self.results.mkdir(parents=True, exist_ok=True)
         for d in ["sonar-scanner", "sonar-work", "trivy", "semgrep"]:
             (self.cache / d).mkdir(parents=True, exist_ok=True)
 
@@ -200,24 +246,36 @@ class Ctx:
         return found
 
     def record(self, tool, repo, status, rc, secs, output, logfile, note=""):
-        self.runs = [r for r in self.runs if not (r["tool"] == tool and r["repo"] == repo)]
+        self.runs = [r for r in self.runs if not (r["tool"] == tool and safe_name(r["repo"]) == safe_name(repo))]
         self.runs.append({
             "tool": tool, "repo": repo, "status": status, "exit_code": rc,
             "seconds": round(secs, 1), "output": output, "log": str(logfile) if logfile else "",
             "note": note, "finished": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         })
+        if status == "failed":
+            self.failed_now += 1
         if not self.dry_run:
-            self.runs_path.write_text(json.dumps(self.runs, indent=2), encoding="utf-8")
+            d = self.report_dir(repo)
+            d.mkdir(parents=True, exist_ok=True)
+            mine = [r for r in self.runs if safe_name(r["repo"]) == safe_name(repo)]
+            (d / "runs.json").write_text(json.dumps(mine, indent=2), encoding="utf-8")
 
 
-def compose_run(ctx, profile, service, args, *, log_name, workdir=None, env_flags=(), timeout=3600):
+def tail(path, n=15) -> str:
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
+    except OSError:
+        return ""
+    return "\n".join("      | " + l for l in lines)
+
+
+def compose_run(ctx, profile, service, args, *, logfile: Path, workdir=None, env_flags=(), timeout=3600):
     cmd = ctx.compose + ["--profile", profile, "run", "--rm", "--no-deps", "-T"]
     if workdir:
         cmd += ["-w", workdir]
     for e in env_flags:
         cmd += ["-e", e]
     cmd += [service] + list(args)
-    logfile = ctx.logs / f"{safe_name(log_name)}.log"
     if ctx.dry_run:
         print("DRY-RUN:", " ".join(subprocess.list2cmdline([c]) if " " in c else c for c in cmd))
         return 0, 0.0, logfile
@@ -241,42 +299,44 @@ def finish(ctx, tool, repo, rc, secs, out_path: Path, logfile, ok_codes=(0,), re
     ctx.record(tool, repo, status, rc, secs, str(out_path.relative_to(ctx.root)), logfile,
                "" if ok else f"exit code {rc}; see log")
     log(f"  {tool:<9} {repo}: {status} (exit {rc}, {secs:.0f}s)" + ("" if ok else f" -> {logfile}"))
+    if not ok:
+        print(tail(logfile))
     return ok
 
 
 # --------------------------------------------------------------------------- static runners
 def run_trivy(ctx, repo, args):
-    out = ctx.raw / "trivy" / f"{safe_name(repo)}.json"
+    out = ctx.raw_dir(repo, "trivy") / "trivy.json"
     ctx.clear(out)
     rc, secs, lf = compose_run(
         ctx, "scanners", "trivy",
         ["fs", "--scanners", "vuln,secret,misconfig", "--format", "json", "--no-progress",
-         "--timeout", "30m", "--output", f"/reports/raw/trivy/{out.name}", f"/src/{repo}"],
-        log_name=f"trivy-{repo}")
+         "--timeout", "30m", "--output", ctx.cpath(out), f"/src/{repo}"],
+        logfile=ctx.log_path(repo, "trivy"))
     finish(ctx, "trivy", repo, rc, secs, out, lf)
 
 
 def run_gitleaks(ctx, repo, args):
-    out = ctx.raw / "gitleaks" / f"{safe_name(repo)}.json"
+    out = ctx.raw_dir(repo, "gitleaks") / "gitleaks.json"
     ctx.clear(out)
     sub = "git" if (ctx.workspace / repo / ".git").exists() else "dir"
     rc, secs, lf = compose_run(
         ctx, "scanners", "gitleaks",
-        [sub, "--report-format", "json", "--report-path", f"/reports/raw/gitleaks/{out.name}",
+        [sub, "--report-format", "json", "--report-path", ctx.cpath(out),
          "--exit-code", "0", "--redact", "--no-banner", f"/src/{repo}"],
-        log_name=f"gitleaks-{repo}", env_flags=GIT_SAFE_DIR_ENV)
+        logfile=ctx.log_path(repo, "gitleaks"), env_flags=GIT_SAFE_DIR_ENV)
     finish(ctx, "gitleaks", repo, rc, secs, out, lf, require_output=False)
 
 
 def run_semgrep(ctx, repo, args):
-    out = ctx.raw / "semgrep" / f"{safe_name(repo)}.json"
+    out = ctx.raw_dir(repo, "semgrep") / "semgrep.json"
     ctx.clear(out)
-    cmd = ["scan", "--json", "--output", f"/reports/raw/semgrep/{out.name}", "--metrics=off",
+    cmd = ["scan", "--json", "--output", ctx.cpath(out), "--metrics=off",
            "--quiet", "--disable-version-check", "--timeout", "60"]
     for c in args.semgrep_config or DEFAULT_SEMGREP_CONFIGS:
         cmd += ["--config", c]
     cmd.append(f"/src/{repo}")
-    rc, secs, lf = compose_run(ctx, "scanners", "semgrep", cmd, log_name=f"semgrep-{repo}",
+    rc, secs, lf = compose_run(ctx, "scanners", "semgrep", cmd, logfile=ctx.log_path(repo, "semgrep"),
                                env_flags=GIT_SAFE_DIR_ENV)
     finish(ctx, "semgrep", repo, rc, secs, out, lf, ok_codes=(0, 1))
 
@@ -332,10 +392,19 @@ def sonar_start(ctx) -> bool:
         log("  ! SonarQube did not become UP within 10 min. Check `docker compose --profile sonar logs sonarqube`;"
             " on Linux the host needs vm.max_map_count>=524288.")
         return False
+    src = "shell environment" if os.environ.get("SONAR_TOKEN") else ".env"
+    envtok, filetok = os.environ.get("SONAR_TOKEN"), ctx.dotenv.get("SONAR_TOKEN")
+    if envtok and filetok and envtok != filetok:
+        log("  ! SONAR_TOKEN in your shell differs from .env; the shell value wins (run `unset SONAR_TOKEN`)")
     try:
         if not sonar_api(ctx, "/api/authentication/validate", token=ctx.sonar_token).get("valid"):
-            log("  ! SONAR_TOKEN was rejected by SonarQube; skipping sonar")
+            log(f"  ! SONAR_TOKEN (from {src}, {len(ctx.sonar_token)} chars) was rejected by SonarQube. Common causes: "
+                "token created before a `down -v` reset, stale value, or stray whitespace/quotes. "
+                "Create a new one: SonarQube > My Account > Security. Skipping sonar.")
             return False
+    except urllib.error.HTTPError as exc:
+        log(f"  ! SonarQube answered HTTP {exc.code} to token validation; skipping sonar")
+        return False
     except (urllib.error.URLError, OSError, ValueError) as exc:
         log(f"  ! token validation failed: {exc}")
         return False
@@ -364,19 +433,20 @@ def run_sonar(ctx, repos, args):
         work = ctx.cache / "sonar-work" / safe
         if not ctx.dry_run:
             shutil.rmtree(work, ignore_errors=True)
-        out = ctx.raw / "sonarqube" / f"{safe}.json"
+        out = ctx.raw_dir(repo, "sonarqube") / "sonarqube.json"
         ctx.clear(out)
         # The workspace is mounted read-only, so the scanner's working dir must live elsewhere.
         cmd = [f"-Dsonar.projectKey={key}", f"-Dsonar.projectName={repo}", "-Dsonar.sources=.",
                f"-Dsonar.working.directory=/tmp/sonar-work/{safe}", "-Dsonar.scm.disabled=true",
                "-Dsonar.sourceEncoding=UTF-8"] + list(args.sonar_arg or [])
-        rc, secs, lf = compose_run(ctx, "sonar", "sonar-scanner", cmd, log_name=f"sonar-{repo}",
+        rc, secs, lf = compose_run(ctx, "sonar", "sonar-scanner", cmd, logfile=ctx.log_path(repo, "sonar"),
                                    workdir=f"/usr/src/{repo}", timeout=7200)
         if ctx.dry_run:
             continue
         if rc != 0:
             ctx.record("sonar", repo, "failed", rc, secs, "", lf, f"scanner exit code {rc}; see log")
             log(f"  sonar     {repo}: failed (exit {rc}) -> {lf}")
+            print(tail(lf, 25))
             continue
         try:
             task_file = work / "report-task.txt"
@@ -410,22 +480,39 @@ def run_sonar(ctx, repos, args):
 
 
 # --------------------------------------------------------------------------- dynamic runners
-def run_zap(ctx, args):
-    label = safe_name(re.sub(r"^https?://", "", args.zap_target).rstrip("/"))
+def host_of(target: str) -> str:
+    return urllib.parse.urlparse(target if "://" in target else "//" + target).hostname or target
+
+
+def adopt(src: Path, dst: Path):
+    """Move a tool-written file from a fixed compose mount into the per-repo results folder."""
+    if src.is_file():
+        dst.unlink(missing_ok=True)
+        shutil.move(str(src), str(dst))
+
+
+def run_zap(ctx, args, name):
     script = "zap-full-scan.py" if args.zap_mode == "full" else "zap-baseline.py"
-    base = ctx.raw / "zap"
-    os.chmod(base, 0o777)  # the ZAP image runs as its own 'zap' user, not LOCAL_UID
-    out = base / f"zap-{label}.json"
+    base = ctx.results / "raw" / "zap"           # fixed by the compose volume (./results/raw/zap)
+    tmp_json, tmp_html = f"zap-{safe_name(name)}.json", f"zap-{safe_name(name)}.html"
+    if not ctx.dry_run:
+        base.mkdir(parents=True, exist_ok=True)
+        os.chmod(base, 0o777)  # the ZAP image runs as its own 'zap' user, not LOCAL_UID
+        (base / tmp_json).unlink(missing_ok=True)
+    out = ctx.raw_dir(name, "zap") / "zap.json"
     ctx.clear(out)
-    cmd = [script, "-t", args.zap_target, "-J", out.name, "-r", f"zap-{label}.html", "-I"]
+    cmd = [script, "-t", args.zap_target, "-J", tmp_json, "-r", tmp_html, "-I"]
     if args.zap_minutes:
         cmd += ["-m", str(args.zap_minutes)]
     log(f"  ZAP {args.zap_mode} scan against {args.zap_target} (target must be attached to the target network)")
-    rc, secs, lf = compose_run(ctx, "dynamic", "zap", cmd, log_name=f"zap-{label}", timeout=6 * 3600)
-    finish(ctx, "zap", label, rc, secs, out, lf, ok_codes=(0, 1, 2))
+    rc, secs, lf = compose_run(ctx, "dynamic", "zap", cmd, logfile=ctx.log_path(name, "zap"), timeout=6 * 3600)
+    if not ctx.dry_run:
+        adopt(base / tmp_json, out)
+        adopt(base / tmp_html, out.with_suffix(".html"))
+    finish(ctx, "zap", name, rc, secs, out, lf, ok_codes=(0, 1, 2))
 
 
-def run_nmap(ctx, args):
+def run_nmap(ctx, args, name):
     dockerfile = ctx.root / "scanners" / "nmap" / "Dockerfile"
     if not dockerfile.is_file():
         if ctx.dry_run:
@@ -436,14 +523,20 @@ def run_nmap(ctx, args):
             log(f"  created missing {dockerfile.relative_to(ctx.root)}")
     if not ctx.dry_run:
         subprocess.run(ctx.compose + ["--profile", "dynamic", "build", "nmap"], cwd=ctx.root, env=ctx.env)
-    label = safe_name(args.nmap_target)
-    out = ctx.raw / "nmap" / f"nmap-{label}.xml"
+    base = ctx.results / "raw" / "nmap"          # fixed by the compose volume (./results/raw/nmap)
+    tmp = f"nmap-{safe_name(name)}.xml"
+    if not ctx.dry_run:
+        base.mkdir(parents=True, exist_ok=True)
+        (base / tmp).unlink(missing_ok=True)
+    out = ctx.raw_dir(name, "nmap") / "nmap.xml"
     ctx.clear(out)
     ports = ["-p", args.nmap_ports] if args.nmap_ports else ["--top-ports", "1000"]
     cmd = ["-sT", "-sV", "-Pn", "-T4", "--open", "--script", "default and safe"] + ports + \
-          ["-oX", f"/reports/{out.name}", args.nmap_target]
-    rc, secs, lf = compose_run(ctx, "dynamic", "nmap", cmd, log_name=f"nmap-{label}", timeout=3600)
-    finish(ctx, "nmap", label, rc, secs, out, lf)
+          ["-oX", f"/reports/{tmp}", args.nmap_target]
+    rc, secs, lf = compose_run(ctx, "dynamic", "nmap", cmd, logfile=ctx.log_path(name, "nmap"), timeout=3600)
+    if not ctx.dry_run:
+        adopt(base / tmp, out)
+    finish(ctx, "nmap", name, rc, secs, out, lf)
 
 
 # --------------------------------------------------------------------------- parsers
@@ -589,7 +682,15 @@ def load_mappings(ctx) -> dict:
         if d and "framework" in d and "cwe_to_ids" in d:
             maps[d["framework"]] = d["cwe_to_ids"]
     if PRIMARY_FRAMEWORK not in maps:
-        log(f"  ! no '{PRIMARY_FRAMEWORK}' mapping in {ctx.mappings_dir}; OWASP columns will be mostly empty")
+        maps[PRIMARY_FRAMEWORK] = json.loads(zlib.decompress(base64.b64decode("".join(_OWASP_2025_Z))))
+        target = ctx.mappings_dir / "owasp_top10_2025.json"
+        try:
+            ctx.mappings_dir.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps({"framework": PRIMARY_FRAMEWORK, "cwe_to_ids": maps[PRIMARY_FRAMEWORK]},
+                                         indent=1, sort_keys=True), encoding="utf-8")
+            log(f"  wrote default {PRIMARY_FRAMEWORK} mapping to {target.relative_to(ctx.root)}")
+        except OSError:
+            pass
     return maps
 
 
@@ -615,18 +716,22 @@ def enrich(findings, maps):
         f["owasp_primary"] = prim[0] if prim else "Unmapped"
 
 
+def repo_dirs(ctx) -> list:
+    if not ctx.results.is_dir():
+        return []
+    return sorted(d for d in ctx.results.iterdir() if d.is_dir() and (d / "raw").is_dir())
+
+
 def collect(ctx) -> list:
-    repos_by_safe = {safe_name(r): r for r in ctx.list_repos()}
+    spec = [("trivy", "trivy.json", parse_trivy), ("gitleaks", "gitleaks.json", parse_gitleaks),
+            ("semgrep", "semgrep.json", parse_semgrep), ("sonarqube", "sonarqube.json", parse_sonar),
+            ("zap", "zap.json", parse_zap), ("nmap", "nmap.xml", parse_nmap)]
     findings = []
-    spec = [("trivy", "*.json", parse_trivy), ("gitleaks", "*.json", parse_gitleaks),
-            ("semgrep", "*.json", parse_semgrep), ("sonarqube", "*.json", parse_sonar)]
-    for sub, pattern, fn in spec:
-        for p in sorted((ctx.raw / sub).glob(pattern)):
-            findings += fn(p, repos_by_safe.get(p.stem, p.stem))
-    for p in sorted((ctx.raw / "zap").glob("zap-*.json")):
-        findings += parse_zap(p, p.stem.removeprefix("zap-"))
-    for p in sorted((ctx.raw / "nmap").glob("nmap-*.xml")):
-        findings += parse_nmap(p, p.stem.removeprefix("nmap-"))
+    for d in repo_dirs(ctx):
+        for sub, fname, fn in spec:
+            p = d / "raw" / sub / fname
+            if p.is_file():
+                findings += fn(p, d.name)
     return findings
 
 
@@ -635,16 +740,10 @@ def sev_rank(s):
     return SEVERITIES.index(s)
 
 
-def build_report(ctx):
-    ctx.ensure_dirs()
-    maps = load_mappings(ctx)
-    findings = collect(ctx)
-    enrich(findings, maps)
-    findings.sort(key=lambda f: (sev_rank(f["severity"]), f["repo"], f["tool"], f["file"], f["line"]))
-    rd = ctx.report_dir
-
-    (rd / "findings.json").write_text(json.dumps(findings, indent=1), encoding="utf-8")
-    with open(rd / "findings.csv", "w", newline="", encoding="utf-8") as fh:
+def write_report(out_dir: Path, title, findings, maps, runs):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "findings.json").write_text(json.dumps(findings, indent=1), encoding="utf-8")
+    with open(out_dir / "findings.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(["id", "tool", "repo", "category", "severity", "rule_id", "title", "file", "line", "cwe",
                     PRIMARY_FRAMEWORK, "tool_reported_owasp", "message"])
@@ -653,11 +752,29 @@ def build_report(ctx):
                         f["file"], f["line"], ";".join(f["cwe"]),
                         ";".join(f["frameworks"].get(PRIMARY_FRAMEWORK, [])), ";".join(f["tool_owasp"]),
                         f["message"]])
+    (out_dir / "report.html").write_text(render_html(title, findings, maps, runs), encoding="utf-8")
 
-    (rd / "report.html").write_text(render_html(ctx, findings, maps), encoding="utf-8")
-    sev_counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
-    log(f"report: {len(findings)} findings " + ", ".join(f"{k}={v}" for k, v in sev_counts.items()))
-    log(f"  -> {rd / 'report.html'}")
+
+def build_report(ctx, only=None):
+    ctx.ensure_dirs()
+    maps = load_mappings(ctx)
+    findings = collect(ctx)
+    enrich(findings, maps)
+    findings.sort(key=lambda f: (sev_rank(f["severity"]), f["repo"], f["tool"], f["file"], f["line"]))
+    existing = [d.name for d in repo_dirs(ctx)]
+    wanted = {safe_name(o) for o in only} if only else None
+    for repo in existing:
+        if wanted and repo not in wanted:
+            continue
+        mine = [f for f in findings if f["repo"] == repo]
+        runs = [r for r in ctx.runs if safe_name(r["repo"]) == repo]
+        write_report(ctx.report_dir(repo), f"Security scan report - {repo}", mine, maps, runs)
+        counts = ", ".join(f"{s}={sum(1 for f in mine if f['severity'] == s)}" for s in SEVERITIES)
+        log(f"report [{repo}]: {len(mine)} findings ({counts})")
+        log(f"  -> {ctx.report_dir(repo) / 'report.html'}")
+    if len(existing) > 1:
+        write_report(ctx.results / "_combined" / "report", "Security scan report - all repos", findings, maps, ctx.runs)
+        log(f"report [all repos]: {len(findings)} findings -> {ctx.results / '_combined' / 'report' / 'report.html'}")
 
 
 def count_table(title, header, rows):
@@ -670,7 +787,7 @@ def sev_badge(s):
     return f"<span class='sev {s}'>{s}</span>"
 
 
-def render_html(ctx, findings, maps) -> str:
+def render_html(title, findings, maps, runs) -> str:
     e = html.escape
     sev_counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
     cards = "".join(f"<div class='card {s}'><b>{n}</b><span>{s}</span></div>" for s, n in sev_counts.items())
@@ -698,7 +815,7 @@ def render_html(ctx, findings, maps) -> str:
     cwe_rows = [[e(c), str(n)] for c, n in sorted(cwe_counts.items(), key=lambda x: -x[1])[:15]]
 
     run_rows = []
-    for r in sorted(ctx.runs, key=lambda r: (r["tool"], r["repo"])):
+    for r in sorted(runs, key=lambda r: (r["tool"], r["repo"])):
         cls = {"ok": "ok", "failed": "bad", "skipped": "warn"}.get(r["status"], "")
         run_rows.append([e(r["tool"]), e(r["repo"]), f"<span class='st {cls}'>{e(r['status'])}</span>",
                          str(r.get("exit_code")), str(r.get("seconds")), e(r.get("note", ""))])
@@ -711,7 +828,7 @@ def render_html(ctx, findings, maps) -> str:
 
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Security scan report</title>
+<title>{e(title)}</title>
 <style>
 :root{{--bg:#fff;--fg:#1b1f24;--mut:#59636e;--line:#d0d7de;--card:#f6f8fa;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700}}
 @media (prefers-color-scheme:dark){{:root{{--bg:#0d1117;--fg:#e6edf3;--mut:#8b949e;--line:#30363d;--card:#161b22;--ok:#3fb950;--bad:#f85149;--warn:#d29922}}}}
@@ -731,7 +848,7 @@ th{{background:var(--card);position:sticky;top:0}} td.n{{text-align:right}}
 .filters{{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}} select,input{{padding:5px 8px;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:4px}}
 code{{font-size:12px;word-break:break-all}} .msg{{color:var(--mut);font-size:12px;max-width:520px}}
 </style></head><body>
-<h1>Security scan report</h1>
+<h1>{e(title)}</h1>
 <div class="mut">Generated {now} &middot; Frameworks: {e(frameworks)} &middot; {len(findings)} findings</div>
 <div class="cards">{cards}</div>
 <div class="grid">
@@ -806,19 +923,21 @@ def cmd_static(ctx, args):
     if "sonar" in tools:
         run_sonar(ctx, repos, args)
     if not args.no_report and not ctx.dry_run:
-        build_report(ctx)
+        build_report(ctx, only=repos)
 
 
 def cmd_dynamic(ctx, args):
     if not (args.zap_target or args.nmap_target):
         sys.exit("dynamic needs --zap-target URL and/or --nmap-target HOST "
                  "(the target must be running and attached to the target network)")
+    name = args.name or host_of(args.zap_target or args.nmap_target)
+    log(f"dynamic scan results are stored under results/{safe_name(name)}/ (override with --name <repo>)")
     if args.nmap_target:
-        run_nmap(ctx, args)
+        run_nmap(ctx, args, name)
     if args.zap_target:
-        run_zap(ctx, args)
+        run_zap(ctx, args, name)
     if not args.no_report and not ctx.dry_run:
-        build_report(ctx)
+        build_report(ctx, only=[name])
 
 
 def main():
@@ -839,6 +958,8 @@ def main():
     st.add_argument("--no-report", action="store_true")
 
     dy = sub.add_parser("dynamic", help="run ZAP and/or Nmap against a running target on the target network")
+    dy.add_argument("--name", help="repo/results folder to file these results under (e.g. juice-shop); "
+                                   "default: the target's hostname")
     dy.add_argument("--zap-target", help="e.g. http://myapp:8080 (hostname as seen from the target network)")
     dy.add_argument("--zap-mode", choices=["baseline", "full"], default="baseline",
                     help="baseline = passive; full = ACTIVE attacks (only against disposable targets)")
@@ -847,7 +968,8 @@ def main():
     dy.add_argument("--nmap-ports", help="e.g. 1-65535 (default: top 1000)")
     dy.add_argument("--no-report", action="store_true")
 
-    sub.add_parser("report", help="rebuild the report from results/raw without scanning")
+    rp = sub.add_parser("report", help="rebuild reports from results/<repo>/raw without scanning")
+    rp.add_argument("--repos", nargs="*", help="only rebuild these repos (default: all)")
 
     args = ap.parse_args()
     root = Path(args.root).resolve()
@@ -858,10 +980,9 @@ def main():
     elif args.cmd == "dynamic":
         cmd_dynamic(ctx, args)
     else:
-        build_report(ctx)
-    failed = [r for r in ctx.runs if r["status"] == "failed"]
-    if failed:
-        log(f"{len(failed)} tool run(s) failed - see results/logs/ (the report lists them under 'Scan coverage')")
+        build_report(ctx, only=args.repos)
+    if ctx.failed_now:
+        log(f"{ctx.failed_now} tool run(s) failed - see results/<repo>/logs/ (reports list them under 'Scan coverage')")
         sys.exit(2)
 
 

@@ -82,7 +82,7 @@ services:
       - scanner-egress
     security_opt:
       - no-new-privileges:true
-    mem_limit: 1g
+    mem_limit: 4g
 
   # Trivy: dependency, filesystem, IaC and image scanning.
   trivy:
